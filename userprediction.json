@@ -1,0 +1,445 @@
+{
+  "version": "Notebook/1.0",
+  "items": [
+    {
+      "type": 1,
+      "content": {
+        "json": "#  AVD User Login Prediction Validator\n---\nThis dashboard compares **predicted login times** (based on historical patterns) against **actual login times** to validate pre-warm accuracy before enabling automation.\n\n>  **Green** = User logged in within ±15 min of prediction &nbsp;&nbsp;  **Yellow** = Deviation 15–45 min &nbsp;&nbsp;  **Red** = No login on predicted day, or >45 min off"
+      },
+      "name": "header"
+    },
+    {
+      "type": 9,
+      "content": {
+        "version": "KqlParameterItem/1.0",
+        "crossComponentResources": [
+          "/subscriptions/f6205c41-42b1-4cad-a126-0c9e6f0ebfc7/resourceGroups/rg-avd-prod-sea-monitoring/providers/Microsoft.OperationalInsights/workspaces/LA-AVD-PROD-SEA",
+          "/subscriptions/806cb204-0113-4764-80e8-d517d18e80d6/resourceGroups/rg-avd-prod-weu-monitoring/providers/Microsoft.OperationalInsights/workspaces/LA-AVD-PROD-WEU"
+        ],
+        "parameters": [
+          {
+            "id": "timeRange",
+            "version": "KqlParameterItem/1.0",
+            "name": "TimeRange",
+            "label": "Lookback Window",
+            "type": 4,
+            "isRequired": true,
+            "value": {
+              "durationMs": 2592000000
+            },
+            "typeSettings": {
+              "selectableValues": [
+                {
+                  "durationMs": 604800000,
+                  "text": "Last 7 days"
+                },
+                {
+                  "durationMs": 1209600000,
+                  "text": "Last 14 days"
+                },
+                {
+                  "durationMs": 2592000000,
+                  "text": "Last 30 days"
+                }
+              ],
+              "allowCustom": false
+            }
+          },
+          {
+            "id": "username",
+            "version": "KqlParameterItem/1.0",
+            "name": "UserFilter",
+            "label": "User (optional)",
+            "type": 2,
+            "multiSelect": true,
+            "quote": "\"",
+            "delimiter": ",",
+            "query": "WVDConnections\n| where TimeGenerated >= ago(30d)\n| summarize by UserName\n| order by UserName asc",
+            "crossComponentResources": [
+              "/subscriptions/f6205c41-42b1-4cad-a126-0c9e6f0ebfc7/resourceGroups/rg-avd-prod-sea-monitoring/providers/Microsoft.OperationalInsights/workspaces/LA-AVD-PROD-SEA",
+              "/subscriptions/806cb204-0113-4764-80e8-d517d18e80d6/resourceGroups/rg-avd-prod-weu-monitoring/providers/Microsoft.OperationalInsights/workspaces/LA-AVD-PROD-WEU"
+            ],
+            "typeSettings": {
+              "additionalResourceOptions": [
+                "value::all"
+              ],
+              "showDefault": false
+            },
+            "defaultValue": "value::all",
+            "queryType": 0,
+            "resourceType": "microsoft.operationalinsights/workspaces",
+            "value": []
+          }
+        ],
+        "style": "pills",
+        "queryType": 0,
+        "resourceType": "microsoft.operationalinsights/workspaces"
+      },
+      "name": "parameters"
+    },
+    {
+      "type": 1,
+      "content": {
+        "json": "##  Summary"
+      },
+      "name": "section1_header"
+    },
+    {
+      "type": 3,
+      "content": {
+        "version": "KqlItem/1.0",
+        "query": "WVDConnections\n| where TimeGenerated >= ago(30d)\n| summarize FirstActivity = min(TimeGenerated)\n    by UserName, LoginDate = bin(TimeGenerated, 1d)\n| extend LoginTimeDecimal = hourofday(FirstActivity) + (datetime_part('minute', FirstActivity) / 60.0)\n| extend DayOfWeek = toint(dayofweek(FirstActivity) / 1d)\n| where DayOfWeek != 0 and DayOfWeek != 6\n| summarize\n    PredictedLogin = avg(LoginTimeDecimal),\n    StdDev         = stdev(LoginTimeDecimal),\n    TrainCount     = count()\n    by UserName, DayOfWeek\n| where TrainCount >= 2\n| join kind=rightouter (\n    WVDConnections\n    | where TimeGenerated {TimeRange}\n    | summarize ActualFirstLogin = min(TimeGenerated)\n        by UserName, LoginDate = bin(TimeGenerated, 1d)\n    | extend ActualLoginDecimal = hourofday(ActualFirstLogin) + (datetime_part('minute', ActualFirstLogin) / 60.0)\n    | extend DayOfWeek = toint(dayofweek(ActualFirstLogin) / 1d)\n    | where DayOfWeek != 0 and DayOfWeek != 6\n    //| where UserName == strcat(\"{UserFilter:label}\")\n    | where \"{UserFilter:label}\" == \"\" or UserName == strcat(\"{UserFilter:label}\")\n) on UserName, DayOfWeek\n| extend DeviationMin = abs(ActualLoginDecimal - PredictedLogin) * 60\n| extend Status = case(\n    isnull(PredictedLogin),  \"NoPrediction\",\n    DeviationMin <= 15,      \"OnTime\",\n    DeviationMin <= 45,      \"SlightDeviation\",\n    \"LargeDeviation\"\n)\n| summarize\n    TotalPredicted  = countif(Status != \"NoPrediction\"),\n    OnTime          = countif(Status == \"OnTime\"),\n    SlightDeviation = countif(Status == \"SlightDeviation\"),\n    LargeDeviation  = countif(Status == \"LargeDeviation\"),\n    NoPrediction    = countif(Status == \"NoPrediction\")\n| extend OnTimePct = round(todouble(OnTime)          / todouble(TotalPredicted) * 100, 1)\n| extend YellowPct = round(todouble(SlightDeviation) / todouble(TotalPredicted) * 100, 1)\n| extend RedPct    = round(todouble(LargeDeviation)  / todouble(TotalPredicted) * 100, 1)\n| project\n    ['✅ On Time (≤15min)']            = OnTime,\n    ['🟡 Slight Deviation (15-45min)'] = SlightDeviation,\n    ['🔴 Large Deviation (>45min)']    = LargeDeviation,\n    ['⬜ No Prediction']               = NoPrediction,\n    ['On-Time %']                      = strcat(tostring(OnTimePct), '%'),\n    ['Yellow %']                       = strcat(tostring(YellowPct), '%'),\n    ['Red %']                          = strcat(tostring(RedPct),    '%')",
+        "size": 4,
+        "title": "Overall Prediction Accuracy",
+        "timeContextFromParameter": "TimeRange",
+        "queryType": 0,
+        "resourceType": "microsoft.operationalinsights/workspaces",
+        "crossComponentResources": [
+          "/subscriptions/f6205c41-42b1-4cad-a126-0c9e6f0ebfc7/resourceGroups/rg-avd-prod-sea-monitoring/providers/Microsoft.OperationalInsights/workspaces/LA-AVD-PROD-SEA",
+          "/subscriptions/806cb204-0113-4764-80e8-d517d18e80d6/resourceGroups/rg-avd-prod-weu-monitoring/providers/Microsoft.OperationalInsights/workspaces/LA-AVD-PROD-WEU"
+        ],
+        "visualization": "table",
+        "tileSettings": {
+          "showBorder": true,
+          "titleContent": {
+            "columnMatch": "Column",
+            "formatter": 1
+          },
+          "leftContent": {
+            "columnMatch": "Value",
+            "formatter": 12,
+            "formatOptions": {
+              "palette": "auto"
+            }
+          }
+        }
+      },
+      "name": "scorecard_tiles"
+    },
+    {
+      "type": 3,
+      "content": {
+        "version": "KqlItem/1.0",
+        "query": "WVDConnections\n| where TimeGenerated >= ago(30d)\n| summarize FirstActivity = min(TimeGenerated)\n    by UserName, LoginDate = bin(TimeGenerated, 1d)\n| extend LoginTimeDecimal = hourofday(FirstActivity) + (datetime_part('minute', FirstActivity) / 60.0)\n| extend DayOfWeek = toint(dayofweek(FirstActivity) / 1d)\n| where DayOfWeek != 0 and DayOfWeek != 6\n| summarize\n    PredictedLogin = avg(LoginTimeDecimal),\n    TrainCount     = count()\n    by UserName, DayOfWeek\n| where TrainCount >= 2\n| join kind=rightouter (\n    WVDConnections\n    | where TimeGenerated {TimeRange}\n    | summarize ActualFirstLogin = min(TimeGenerated)\n        by UserName, LoginDate = bin(TimeGenerated, 1d)\n    | extend ActualLoginDecimal = hourofday(ActualFirstLogin) + (datetime_part('minute', ActualFirstLogin) / 60.0)\n    | extend DayOfWeek = toint(dayofweek(ActualFirstLogin) / 1d)\n    | where DayOfWeek != 0 and DayOfWeek != 6\n   | where \"{UserFilter:label}\" == \"\" or UserName == strcat(\"{UserFilter:label}\")\n) on UserName, DayOfWeek\n| extend DeviationMin = abs(ActualLoginDecimal - PredictedLogin) * 60\n| extend Status = case(\n    isnull(PredictedLogin), \"No Prediction\",\n    DeviationMin <= 15,     \"On Time\",\n    DeviationMin <= 45,     \"Slight Deviation\",\n    \"Large Deviation\"\n)\n| summarize Count = count() by Status",
+        "size": 3,
+        "title": "Status Distribution",
+        "timeContextFromParameter": "TimeRange",
+        "queryType": 0,
+        "resourceType": "microsoft.operationalinsights/workspaces",
+        "crossComponentResources": [
+          "/subscriptions/f6205c41-42b1-4cad-a126-0c9e6f0ebfc7/resourceGroups/rg-avd-prod-sea-monitoring/providers/Microsoft.OperationalInsights/workspaces/LA-AVD-PROD-SEA",
+          "/subscriptions/806cb204-0113-4764-80e8-d517d18e80d6/resourceGroups/rg-avd-prod-weu-monitoring/providers/Microsoft.OperationalInsights/workspaces/LA-AVD-PROD-WEU"
+        ],
+        "visualization": "piechart",
+        "chartSettings": {
+          "seriesLabelSettings": [
+            {
+              "seriesName": "On Time",
+              "color": "green"
+            },
+            {
+              "seriesName": "Slight Deviation",
+              "color": "yellow"
+            },
+            {
+              "seriesName": "Large Deviation",
+              "color": "red"
+            },
+            {
+              "seriesName": "No Prediction",
+              "color": "gray"
+            }
+          ]
+        }
+      },
+      "customWidth": "40",
+      "name": "donut_chart"
+    },
+    {
+      "type": 3,
+      "content": {
+        "version": "KqlItem/1.0",
+        "query": "WVDConnections\n| where TimeGenerated >= ago(30d)\n| summarize FirstActivity = min(TimeGenerated)\n    by UserName, LoginDate = bin(TimeGenerated, 1d)\n| extend LoginTimeDecimal = hourofday(FirstActivity) + (datetime_part('minute', FirstActivity) / 60.0)\n| extend DayOfWeek = toint(dayofweek(FirstActivity) / 1d)\n| where DayOfWeek != 0 and DayOfWeek != 6\n| summarize\n    PredictedLogin = avg(LoginTimeDecimal),\n    TrainCount     = count()\n    by UserName, DayOfWeek\n| where TrainCount >= 2\n| join kind=rightouter (\n    WVDConnections\n    | where TimeGenerated {TimeRange}\n    | summarize ActualFirstLogin = min(TimeGenerated)\n        by UserName, LoginDate = bin(TimeGenerated, 1d)\n    | extend ActualLoginDecimal = hourofday(ActualFirstLogin) + (datetime_part('minute', ActualFirstLogin) / 60.0)\n    | extend DayOfWeek = toint(dayofweek(ActualFirstLogin) / 1d)\n    | where DayOfWeek != 0 and DayOfWeek != 6\n    | where \"{UserFilter:label}\" == \"\" or UserName == strcat(\"{UserFilter:label}\")\n) on UserName, DayOfWeek\n| extend DeviationMin = abs(ActualLoginDecimal - PredictedLogin) * 60\n| extend Status = case(\n    isnull(PredictedLogin), \"No Prediction\",\n    DeviationMin <= 15,     \"On Time\",\n    DeviationMin <= 45,     \"Slight Deviation\",\n    \"Large Deviation\"\n)\n| summarize OnTimePct = round(todouble(countif(Status == \"On Time\")) / todouble(countif(Status != \"No Prediction\")) * 100, 0)\n    by LoginDate\n| order by LoginDate asc",
+        "size": 0,
+        "title": "Daily On-Time % Trend",
+        "timeContextFromParameter": "TimeRange",
+        "queryType": 0,
+        "resourceType": "microsoft.operationalinsights/workspaces",
+        "crossComponentResources": [
+          "/subscriptions/f6205c41-42b1-4cad-a126-0c9e6f0ebfc7/resourceGroups/rg-avd-prod-sea-monitoring/providers/Microsoft.OperationalInsights/workspaces/LA-AVD-PROD-SEA",
+          "/subscriptions/806cb204-0113-4764-80e8-d517d18e80d6/resourceGroups/rg-avd-prod-weu-monitoring/providers/Microsoft.OperationalInsights/workspaces/LA-AVD-PROD-WEU"
+        ],
+        "visualization": "linechart",
+        "chartSettings": {
+          "ySettings": {
+            "min": 0,
+            "max": 100
+          }
+        }
+      },
+      "customWidth": "60",
+      "name": "trend_line"
+    },
+    {
+      "type": 1,
+      "content": {
+        "json": "##  Day-by-Day Prediction vs Actual "
+      },
+      "name": "section2_header"
+    },
+    {
+      "type": 3,
+      "content": {
+        "version": "KqlItem/1.0",
+        "query": "WVDConnections\n| where TimeGenerated >= ago(30d)\n| summarize FirstActivity = min(TimeGenerated)\n    by UserName, LoginDate = bin(TimeGenerated, 1d)\n| extend LoginTimeDecimal = hourofday(FirstActivity) + (datetime_part('minute', FirstActivity) / 60.0)\n| extend DayOfWeek = toint(dayofweek(FirstActivity) / 1d)\n| where DayOfWeek != 0 and DayOfWeek != 6\n| summarize\n    PredictedLogin = avg(LoginTimeDecimal),\n    StdDev         = stdev(LoginTimeDecimal),\n    TrainCount     = count()\n    by UserName, DayOfWeek\n| where TrainCount >= 2\n| extend PredHour = toint(PredictedLogin)\n| extend PredMin  = toint((PredictedLogin - toint(PredictedLogin)) * 60)\n| extend PredictedTimeStr = strcat(\n    iff(PredHour < 10, strcat('0', tostring(PredHour)), tostring(PredHour)),\n    ':',\n    iff(PredMin  < 10, strcat('0', tostring(PredMin)),  tostring(PredMin))\n  )\n| join kind=rightouter (\n    WVDConnections\n    | where TimeGenerated {TimeRange}\n    | summarize ActualFirstLogin = min(TimeGenerated)\n        by UserName, LoginDate = bin(TimeGenerated, 1d)\n    | extend ActualLoginDecimal = hourofday(ActualFirstLogin) + (datetime_part('minute', ActualFirstLogin) / 60.0)\n    | extend DayOfWeek = toint(dayofweek(ActualFirstLogin) / 1d)\n    | where DayOfWeek != 0 and DayOfWeek != 6\n    | where \"{UserFilter:label}\" == \"\" or UserName == strcat(\"{UserFilter:label}\")\n    | extend ActHour = hourofday(ActualFirstLogin)\n    | extend ActMin  = datetime_part('minute', ActualFirstLogin)\n    | extend ActualTimeStr = strcat(\n        iff(ActHour < 10, strcat('0', tostring(ActHour)), tostring(ActHour)),\n        ':',\n        iff(ActMin  < 10, strcat('0', tostring(ActMin)),  tostring(ActMin))\n      )\n) on UserName, DayOfWeek\n| extend DeviationMin = round((ActualLoginDecimal - PredictedLogin) * 60, 0)\n| extend AbsDevMin    = abs(DeviationMin)\n| extend Status = case(\n    isnull(PredictedLogin), \"⬜ No Prediction\",\n    AbsDevMin <= 15,        \"🟢 On Time\",\n    AbsDevMin <= 45,        \"🟡 Slight Deviation\",\n    \"🔴 Large Deviation\"\n)\n| extend DeviationLabel = case(\n    isnull(PredictedLogin), \"N/A\",\n    DeviationMin > 0,  strcat('+', tostring(toint(DeviationMin)), ' min late'),\n    DeviationMin < 0,  strcat(tostring(toint(DeviationMin)), ' min early'),\n    'Exact'\n)\n| project\n    Date              = format_datetime(LoginDate, 'yyyy-MM-dd'),\n    Day               = case(DayOfWeek==1,'Mon',DayOfWeek==2,'Tue',DayOfWeek==3,'Wed',DayOfWeek==4,'Thu','Fri'),\n    UserName,\n    Predicted         = PredictedTimeStr,\n    Actual            = ActualTimeStr,\n    Deviation         = DeviationLabel,\n    Status,\n    ['Std Dev (min)'] = round(StdDev * 60, 1)\n| order by Date desc, UserName asc",
+        "size": 0,
+        "title": "Prediction vs Actual — Full Detail Log",
+        "timeContextFromParameter": "TimeRange",
+        "queryType": 0,
+        "resourceType": "microsoft.operationalinsights/workspaces",
+        "crossComponentResources": [
+          "/subscriptions/f6205c41-42b1-4cad-a126-0c9e6f0ebfc7/resourceGroups/rg-avd-prod-sea-monitoring/providers/Microsoft.OperationalInsights/workspaces/LA-AVD-PROD-SEA",
+          "/subscriptions/806cb204-0113-4764-80e8-d517d18e80d6/resourceGroups/rg-avd-prod-weu-monitoring/providers/Microsoft.OperationalInsights/workspaces/LA-AVD-PROD-WEU"
+        ],
+        "visualization": "table",
+        "gridSettings": {
+          "formatters": [
+            {
+              "columnMatch": "Status",
+              "formatter": 18,
+              "formatOptions": {
+                "thresholdsOptions": "icons",
+                "thresholdsGrid": [
+                  {
+                    "operator": "contains",
+                    "thresholdValue": "🟢",
+                    "representation": "success",
+                    "text": "{0}"
+                  },
+                  {
+                    "operator": "contains",
+                    "thresholdValue": "🟡",
+                    "representation": "warning",
+                    "text": "{0}"
+                  },
+                  {
+                    "operator": "contains",
+                    "thresholdValue": "🔴",
+                    "representation": "critical",
+                    "text": "{0}"
+                  },
+                  {
+                    "operator": "Default",
+                    "thresholdValue": null,
+                    "representation": "unknown",
+                    "text": "{0}"
+                  }
+                ]
+              }
+            },
+            {
+              "columnMatch": "Deviation",
+              "formatter": 18,
+              "formatOptions": {
+                "thresholdsOptions": "colors",
+                "thresholdsGrid": [
+                  {
+                    "operator": "contains",
+                    "thresholdValue": "early",
+                    "representation": "blue",
+                    "text": "{0}"
+                  },
+                  {
+                    "operator": "contains",
+                    "thresholdValue": "late",
+                    "representation": "orange",
+                    "text": "{0}"
+                  },
+                  {
+                    "operator": "Default",
+                    "thresholdValue": null,
+                    "representation": "green",
+                    "text": "{0}"
+                  }
+                ]
+              }
+            }
+          ],
+          "rowLimit": 500,
+          "filter": true,
+          "sortBy": [
+            {
+              "itemKey": "Date",
+              "sortOrder": 2
+            }
+          ]
+        },
+        "sortBy": [
+          {
+            "itemKey": "Date",
+            "sortOrder": 2
+          }
+        ]
+      },
+      "name": "detail_table"
+    },
+    {
+      "type": 1,
+      "content": {
+        "json": "##  Per-User Accuracy Summary"
+      },
+      "name": "section3_header"
+    },
+    {
+      "type": 3,
+      "content": {
+        "version": "KqlItem/1.0",
+        "query": "WVDConnections\n| where TimeGenerated >= ago(30d)\n| summarize FirstActivity = min(TimeGenerated)\n    by UserName, LoginDate = bin(TimeGenerated, 1d)\n| extend LoginTimeDecimal = hourofday(FirstActivity) + (datetime_part('minute', FirstActivity) / 60.0)\n| extend DayOfWeek = toint(dayofweek(FirstActivity) / 1d)\n| where DayOfWeek != 0 and DayOfWeek != 6\n| summarize\n    PredictedLogin = avg(LoginTimeDecimal),\n    StdDev         = stdev(LoginTimeDecimal),\n    TrainCount     = count()\n    by UserName, DayOfWeek\n| where TrainCount >= 2\n| join kind=rightouter (\n    WVDConnections\n    | where TimeGenerated {TimeRange}\n    | summarize ActualFirstLogin = min(TimeGenerated)\n        by UserName, LoginDate = bin(TimeGenerated, 1d)\n    | extend ActualLoginDecimal = hourofday(ActualFirstLogin) + (datetime_part('minute', ActualFirstLogin) / 60.0)\n    | extend DayOfWeek = toint(dayofweek(ActualFirstLogin) / 1d)\n    | where DayOfWeek != 0 and DayOfWeek != 6\n    | where \"{UserFilter:label}\" == \"\" or UserName == strcat(\"{UserFilter:label}\")\n) on UserName, DayOfWeek\n| extend DeviationMin = abs(ActualLoginDecimal - PredictedLogin) * 60\n| extend Status = case(\n    isnull(PredictedLogin), \"NoPrediction\",\n    DeviationMin <= 15,     \"OnTime\",\n    DeviationMin <= 45,     \"SlightDeviation\",\n    \"LargeDeviation\"\n)\n| summarize\n    TotalDays       = count(),\n    OnTime          = countif(Status == \"OnTime\"),\n    SlightDeviation = countif(Status == \"SlightDeviation\"),\n    LargeDeviation  = countif(Status == \"LargeDeviation\"),\n    AvgDeviationMin = round(avg(DeviationMin), 1)\n    by UserName\n| extend Predicted  = OnTime + SlightDeviation + LargeDeviation\n| extend OnTimePct  = round(todouble(OnTime) / todouble(Predicted) * 100, 0)\n| extend Recommendation = case(\n    OnTimePct >= 80, \"✅ Ready for pre-warm\",\n    OnTimePct >= 60, \"⚠️ Monitor more\",\n    \"❌ Not suitable yet\"\n)\n| project\n    UserName,\n    ['Total Login Days']     = TotalDays,\n    ['🟢 On Time']           = OnTime,\n    ['🟡 Slight']            = SlightDeviation,\n    ['🔴 Large']             = LargeDeviation,\n    ['On-Time %']            = strcat(tostring(OnTimePct), '%'),\n    ['Avg Deviation (min)']  = AvgDeviationMin,\n    Recommendation\n| order by ['On-Time %'] desc",
+        "size": 0,
+        "title": "Per-User Prediction Accuracy & Pre-Warm Readiness",
+        "timeContextFromParameter": "TimeRange",
+        "queryType": 0,
+        "resourceType": "microsoft.operationalinsights/workspaces",
+        "crossComponentResources": [
+          "/subscriptions/f6205c41-42b1-4cad-a126-0c9e6f0ebfc7/resourceGroups/rg-avd-prod-sea-monitoring/providers/Microsoft.OperationalInsights/workspaces/LA-AVD-PROD-SEA",
+          "/subscriptions/806cb204-0113-4764-80e8-d517d18e80d6/resourceGroups/rg-avd-prod-weu-monitoring/providers/Microsoft.OperationalInsights/workspaces/LA-AVD-PROD-WEU"
+        ],
+        "visualization": "table",
+        "gridSettings": {
+          "formatters": [
+            {
+              "columnMatch": "On-Time %",
+              "formatter": 18,
+              "formatOptions": {
+                "thresholdsOptions": "colors",
+                "thresholdsGrid": [
+                  {
+                    "operator": ">=",
+                    "thresholdValue": "80",
+                    "representation": "green",
+                    "text": "{0}"
+                  },
+                  {
+                    "operator": ">=",
+                    "thresholdValue": "60",
+                    "representation": "yellow",
+                    "text": "{0}"
+                  },
+                  {
+                    "operator": "Default",
+                    "thresholdValue": null,
+                    "representation": "red",
+                    "text": "{0}"
+                  }
+                ]
+              }
+            },
+            {
+              "columnMatch": "Recommendation",
+              "formatter": 18,
+              "formatOptions": {
+                "thresholdsOptions": "icons",
+                "thresholdsGrid": [
+                  {
+                    "operator": "contains",
+                    "thresholdValue": "✅",
+                    "representation": "success",
+                    "text": "{0}"
+                  },
+                  {
+                    "operator": "contains",
+                    "thresholdValue": "⚠️",
+                    "representation": "warning",
+                    "text": "{0}"
+                  },
+                  {
+                    "operator": "contains",
+                    "thresholdValue": "❌",
+                    "representation": "critical",
+                    "text": "{0}"
+                  },
+                  {
+                    "operator": "Default",
+                    "thresholdValue": null,
+                    "representation": "unknown",
+                    "text": "{0}"
+                  }
+                ]
+              }
+            }
+          ],
+          "rowLimit": 200,
+          "filter": true
+        }
+      },
+      "name": "per_user_table"
+    },
+    {
+      "type": 1,
+      "content": {
+        "json": "##  Day-of-the-Week & Deviation Analysis"
+      },
+      "name": "section4_header"
+    },
+    {
+      "type": 3,
+      "content": {
+        "version": "KqlItem/1.0",
+        "query": "WVDConnections\n| where TimeGenerated >= ago(30d)\n| summarize FirstActivity = min(TimeGenerated)\n    by UserName, LoginDate = bin(TimeGenerated, 1d)\n| extend LoginTimeDecimal = hourofday(FirstActivity) + (datetime_part('minute', FirstActivity) / 60.0)\n| extend DayOfWeek = toint(dayofweek(FirstActivity) / 1d)\n| where DayOfWeek != 0 and DayOfWeek != 6\n| summarize\n    PredictedLogin = avg(LoginTimeDecimal),\n    TrainCount     = count()\n    by UserName, DayOfWeek\n| where TrainCount >= 2\n| join kind=rightouter (\n    WVDConnections\n    | where TimeGenerated {TimeRange}\n    | summarize ActualFirstLogin = min(TimeGenerated)\n        by UserName, LoginDate = bin(TimeGenerated, 1d)\n    | extend ActualLoginDecimal = hourofday(ActualFirstLogin) + (datetime_part('minute', ActualFirstLogin) / 60.0)\n    | extend DayOfWeek = toint(dayofweek(ActualFirstLogin) / 1d)\n    | where DayOfWeek != 0 and DayOfWeek != 6\n    | where \"{UserFilter:label}\" == \"\" or UserName == strcat(\"{UserFilter:label}\")\n) on UserName, DayOfWeek\n| extend DeviationMin = abs(ActualLoginDecimal - PredictedLogin) * 60\n| extend OnTime = iff(DeviationMin <= 15 and isnotnull(PredictedLogin), 1, 0)\n| summarize\n    OnTimePct  = round(todouble(sum(OnTime)) / todouble(count()) * 100, 0),\n    LoginCount = count()\n    by DayOfWeek\n| extend DayName = case(\n    DayOfWeek == 1, 'Monday',\n    DayOfWeek == 2, 'Tuesday',\n    DayOfWeek == 3, 'Wednesday',\n    DayOfWeek == 4, 'Thursday',\n    'Friday'\n)\n| project DayName, ['On-Time %'] = OnTimePct, ['Login Count'] = LoginCount\n| order by ['On-Time %'] desc",
+        "size": 3,
+        "title": "Accuracy by Day of Week",
+        "timeContextFromParameter": "TimeRange",
+        "queryType": 0,
+        "resourceType": "microsoft.operationalinsights/workspaces",
+        "crossComponentResources": [
+          "/subscriptions/f6205c41-42b1-4cad-a126-0c9e6f0ebfc7/resourceGroups/rg-avd-prod-sea-monitoring/providers/Microsoft.OperationalInsights/workspaces/LA-AVD-PROD-SEA",
+          "/subscriptions/806cb204-0113-4764-80e8-d517d18e80d6/resourceGroups/rg-avd-prod-weu-monitoring/providers/Microsoft.OperationalInsights/workspaces/LA-AVD-PROD-WEU"
+        ],
+        "visualization": "categoricalbar",
+        "chartSettings": {
+          "seriesLabelSettings": [
+            {
+              "seriesName": "On-Time %",
+              "color": "green"
+            }
+          ]
+        }
+      },
+      "customWidth": "50",
+      "name": "dow_bar"
+    },
+    {
+      "type": 3,
+      "content": {
+        "version": "KqlItem/1.0",
+        "query": "WVDConnections\n| where TimeGenerated >= ago(30d)\n| summarize FirstActivity = min(TimeGenerated)\n    by UserName, LoginDate = bin(TimeGenerated, 1d)\n| extend LoginTimeDecimal = hourofday(FirstActivity) + (datetime_part('minute', FirstActivity) / 60.0)\n| extend DayOfWeek = toint(dayofweek(FirstActivity) / 1d)\n| where DayOfWeek != 0 and DayOfWeek != 6\n| summarize\n    PredictedLogin = avg(LoginTimeDecimal),\n    TrainCount     = count()\n    by UserName, DayOfWeek\n| where TrainCount >= 2\n| join kind=rightouter (\n    WVDConnections\n    | where TimeGenerated {TimeRange}\n    | summarize ActualFirstLogin = min(TimeGenerated)\n        by UserName, LoginDate = bin(TimeGenerated, 1d)\n    | extend ActualLoginDecimal = hourofday(ActualFirstLogin) + (datetime_part('minute', ActualFirstLogin) / 60.0)\n    | extend DayOfWeek = toint(dayofweek(ActualFirstLogin) / 1d)\n    | where DayOfWeek != 0 and DayOfWeek != 6\n    | where \"{UserFilter:label}\" == \"\" or UserName == strcat(\"{UserFilter:label}\")\n) on UserName, DayOfWeek\n| extend DeviationMin = (ActualLoginDecimal - PredictedLogin) * 60\n| where isnotnull(DeviationMin)\n| summarize UserCount = count() by DeviationBucket = bin(DeviationMin, 15)\n| extend BucketLabel = strcat(\n    iff(toint(DeviationBucket) >= 0, '+', ''),\n    tostring(toint(DeviationBucket)),\n    ' to ',\n    iff(toint(DeviationBucket) + 15 >= 0, '+', ''),\n    tostring(toint(DeviationBucket) + 15),\n    ' min'\n  )\n| project BucketLabel, UserCount, DeviationBucket\n| order by DeviationBucket asc",
+        "size": 3,
+        "title": "Deviation Distribution (- = early, + = late)",
+        "timeContextFromParameter": "TimeRange",
+        "queryType": 0,
+        "resourceType": "microsoft.operationalinsights/workspaces",
+        "crossComponentResources": [
+          "/subscriptions/f6205c41-42b1-4cad-a126-0c9e6f0ebfc7/resourceGroups/rg-avd-prod-sea-monitoring/providers/Microsoft.OperationalInsights/workspaces/LA-AVD-PROD-SEA",
+          "/subscriptions/806cb204-0113-4764-80e8-d517d18e80d6/resourceGroups/rg-avd-prod-weu-monitoring/providers/Microsoft.OperationalInsights/workspaces/LA-AVD-PROD-WEU"
+        ],
+        "visualization": "barchart",
+        "chartSettings": {
+          "xAxis": "BucketLabel",
+          "seriesLabelSettings": [
+            {
+              "seriesName": "UserCount",
+              "color": "blue"
+            }
+          ]
+        }
+      },
+      "customWidth": "50",
+      "name": "deviation_histogram"
+    }
+  ],
+  "fallbackResourceIds": [
+    "Azure Monitor"
+  ],
+  "fromTemplateId": "AVD-PreWarm-Validator",
+  "$schema": "https://github.com/Microsoft/Application-Insights-Workbooks/blob/master/schema/workbook.json"
+}
